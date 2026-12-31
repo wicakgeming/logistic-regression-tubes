@@ -1,0 +1,45 @@
+{
+  "n_raw": 145460,
+  "n_clean": 81334,
+  "n_ranking": 81154,
+  "n_sample": 900,
+  "seed": 42,
+  "ranking": [
+    {
+      "feature": "Humidity3pm",
+      "r": 0.458741741435269,
+      "skew": -0.018778226033872383,
+      "selected": true
+    },
+    {
+      "feature": "Cloud3pm",
+      "r": 0.38214173155224973,
+      "skew": -0.2223873383559838,
+      "selected": true
+    },
+    {
+      "feature": "Pressure3pm",
+      "r": -0.23355601945753107,
+      "skew": -0.01525127870869095,
+      "selected": true
+    },
+    {
+      "feature": "Rainfall",
+      "r": 0.2323069942210954,
+      "skew": 10.03028631133425,
+      "selected": false
+    },
+    {
+      "feature": "Temp3pm",
+      "r": -0.18887101786642044,
+      "skew": 0.28950703521152665,
+      "selected": false
+    },
+    {
+      "feature": "WindSpeed3pm",
+      "r": 0.08929670357089936,
+      "skew": 0.6038948903147419,
+      "selected": false
+    }
+  ]
+}

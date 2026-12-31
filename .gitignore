@@ -2,3 +2,4 @@ weatherAUS.csv
 .venv/
 venv/
 __pycache__/
+.pytest_cache/

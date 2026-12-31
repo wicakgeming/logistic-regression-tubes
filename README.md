@@ -1,50 +1,72 @@
-# Amba Forecast — Prediksi Hujan Harian ($t+1$) — Regresi Linear Sederhana
+# Amba Forecast
 
-**Amba Forecast (Versi Regresi Linear Sederhana)** adalah aplikasi web prediksi status hujan besok (`RainTomorrow`) berbasis **Simple Linear Regression (Ordinary Least Squares / OLS)** dengan rumus klasik:
+Pengenalan pola hari hujan dan tidak hujan dengan **regresi linear berganda + Ridge**. Aplikasi menerima kondisi cuaca jam 3 sore hari ini (kelembapan, tutupan awan, tekanan udara), lalu memperkirakan apakah besok hujan.
 
-$$\hat{y} = a + b \cdot x$$
+Tugas Besar Kecerdasan Buatan, topik Pengenalan Pola berbasis Pembelajaran Mesin. Nama repositori ini salah penamaan sejak awal: isinya regresi linear, bukan regresi logistik.
 
-Aplikasi ini dibuat untuk tugas besar mata kuliah **Kecerdasan Buatan** (*Pembelajaran Mesin untuk Pengenalan Pola*) menggunakan dataset Kaggle *Rain in Australia* (`weatherAUS.csv`), sebagai pembanding langsung terhadap versi **Logistic Regression** pada branch `main` dengan jumlah data bersih dan pembagian data latih/uji yang identik (80% train / 20% test, stratified).
+## Model
 
-## Fitur Tunggal yang Dipilih
-Dari 6 fitur cuaca inti, **`Humidity3pm` (Kelembapan Sore, %)** dipilih sebagai variabel independen $x$ karena memiliki korelasi Pearson tertinggi terhadap `RainTomorrow` ($r = +0.4588$).
+```text
+z_j = (x_j - rata-rata_j) / simpangan baku_j
+ŷ   = b0 + b1·z1 + b2·z2 + b3·z3
+Hujan jika ŷ >= 0,40
+```
 
-## Rumus Biasa (Tanpa Z-Score & Tanpa Sigmoid)
-- **Slope ($b$):**
-  $$b = \frac{n \sum (x_i y_i) - (\sum x_i)(\sum y_i)}{n \sum (x_i^2) - (\sum x_i)^2} = 0.009331$$
-- **Intercept ($a$):**
-  $$a = \bar{y} - b \cdot \bar{x} = -0.242744$$
-- **Persamaan Akhir:**
-  $$\hat{y} = -0.242744 + 0.009331 \cdot \text{Humidity3pm}$$
-- **Aturan Keputusan (Threshold = 0.50):**
-  - Jika $\hat{y} \ge 0.50$ (`Humidity3pm ≥ 79.60%`) $\implies$ **Hujan (Kelas 1)**
-  - Jika $\hat{y} < 0.50$ (`Humidity3pm < 79.60%`) $\implies$ **Tidak Hujan (Kelas 0)**
+Bobot dihitung dari sistem `(R + λI) b = c`, dengan `R` matriks korelasi antarfitur, `c` kovarians z dengan y, dan `b0` rata-rata y. Sistem 3 persamaan itu diselesaikan dengan eliminasi Gauss yang ditulis sendiri di `amba_model.py`. Jika λ = 0, modelnya sama dengan regresi linear berganda biasa.
 
-## Hasil Evaluasi (Test Set: 16.267 Data)
-- **Metrik Regresi:** $R^2 = 0.2132$ | MSE $= 0.1418$ | RMSE $= 0.3765$ | MAE $= 0.3051$
-- **Metrik Klasifikasi (Threshold 0.50):** Accuracy $= 82.07\%$ | Precision $= 80.21\%$ | Recall $= 31.81\%$ | F1-Score $= 45.56\%$
+| Fitur | Rata-rata | Simpangan baku | Bobot b |
+|---|---|---|---|
+| Humidity3pm (%) | 52,397222 | 19,907159 | +0,178950 |
+| Cloud3pm (okta) | 4,627778 | 2,631604 | +0,043653 |
+| Pressure3pm (hPa) | 1014,747778 | 7,202546 | −0,116841 |
 
-## Struktur Proyek
-- `weatherAUS.csv` — Dataset *Rain in Australia* (letakkan di root folder proyek untuk melatih ulang).
-- `requirements.txt` — Daftar library Python yang dibutuhkan.
-- `train_amba_forecast.py` — Skrip preprocessing, pemilihan fitur berdasarkan korelasi, perhitungan manual OLS ($a$ dan $b$), verifikasi `scikit-learn`, evaluasi, dan penyimpanan artefak `amba_forecast_linear_model.json`.
-- `app.py` — Aplikasi web interaktif berbasis Streamlit dengan 3 tab (*Prediksi Besok*, *Bedah Rumus & Perhitungan Manual*, dan *Evaluasi Model & Parameter*).
-- `amba_forecast_linear_model.json` — File parameter & statistik model terlatih (lintas versi Python/scikit-learn).
+`b0 = 0,236111`, `λ = 0,01`, ambang `0,40`. λ dan ambang dipilih dengan 5-fold cross-validation di data latih.
 
-## Cara Instalasi & Menjalankan
+## Dataset
 
-### 1. Install Dependencies
+900 baris yang diambil acak terstratifikasi (seed 42) dari 81.334 baris bersih *Rain in Australia* (Kaggle): 720 data latih dan 180 data uji. Porsi hujan sekitar 23,6%. Berkasnya ada di `data/amba_forecast_900.csv`.
+
+## Hasil
+
+| Model | Akurasi | Presisi hujan | Recall hujan | F1 macro |
+|---|---|---|---|---|
+| Selalu tidak hujan | 76,67% | – | 0,00% | 0,4340 |
+| Model lama (1 fitur, ambang 0,50) | 82,22% | 81,25% | 30,95% | 0,6712 |
+| **Model akhir** | **83,33%** | **64,29%** | **64,29%** | **0,7671** |
+
+Angka di atas dari 180 data uji. Pada 80.434 baris lain yang tidak ikut melatih model, model akhir mencapai akurasi 82,01%, recall hujan 59,87%, dan F1 macro 0,7469. Konsekuensinya, presisi turun: alarm palsu lebih banyak daripada model lama.
+
+## Menjalankan
+
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. Latih Model (Opsional, artefak JSON sudah tersedia)
-```bash
-python train_amba_forecast.py
-```
-
-### 3. Jalankan Aplikasi Web Streamlit
-```bash
 streamlit run app.py
 ```
-Buka URL lokal yang muncul di terminal (biasanya `http://localhost:8501`) di browser Anda.
+
+Melatih ulang dan memvalidasi (tidak perlu berkas Kaggle):
+
+```bash
+python train_amba_forecast.py
+python validate_amba_forecast.py
+python -m pytest        # perlu: pip install pytest
+```
+
+Membuat ulang dataset 900 baris, dan menguji pada baris di luar 900, memerlukan `weatherAUS.csv` dari Kaggle:
+
+```bash
+python buat_dataset.py --data weatherAUS.csv
+python validate_amba_forecast.py --data weatherAUS.csv
+```
+
+## Isi repositori
+
+| Berkas | Isi |
+|---|---|
+| `amba_model.py` | Inti model from scratch: z-score, matriks R dan c, eliminasi Gauss, metrik, cross-validation |
+| `buat_dataset.py` | Mengambil 900 baris dari data Kaggle, membagi latih/uji, dan memilih contoh hitung manual |
+| `train_amba_forecast.py` | Memilih λ dan ambang, melatih, menguji, mencocokkan dengan scikit-learn |
+| `validate_amba_forecast.py` | Pembanding, 10 random seed, uji kronologis, uji di luar sampel |
+| `app.py` | Aplikasi web Streamlit |
+| `amba_forecast_model.json` | Parameter dan hasil yang dibaca aplikasi |
+| `data/` | Dataset 900 baris, peringkat fitur, hasil validasi |
+| `DOCS.md` | Penjelasan langkah demi langkah, termasuk hitung manual |
