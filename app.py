@@ -1,689 +1,402 @@
 """
-Amba Forecast - Aplikasi Web Prediksi Hujan Harian (t+1)
-Versi Regresi Linear Sederhana (y = a + b*x) — Tanpa Z-Score & Tanpa Sigmoid
-Tugas Besar Kecerdasan Buatan (Pembelajaran Mesin untuk Pengenalan Pola)
+Amba Forecast - Aplikasi web prediksi hujan besok (t+1)
+Regresi Linear Berganda + Ridge, dihitung from scratch (amba_model.py)
+Tugas Besar Kecerdasan Buatan (Pengenalan Pola berbasis Pembelajaran Mesin)
 """
 
 import json
-import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.linear_model import LinearRegression
 
-# Konfigurasi halaman (wajib dipanggil paling awal)
-st.set_page_config(
-    page_title="Amba Forecast - Regresi Linear Sederhana",
-    page_icon="📈",
-    layout="wide",
-)
+st.set_page_config(page_title="Amba Forecast - Prediksi Hujan Besok", page_icon="🌦️", layout="wide")
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "amba_forecast_linear_model.json"
+MODEL_PATH = BASE_DIR / "amba_forecast_model.json"
+VALIDATION_PATH = BASE_DIR / "data" / "hasil_validasi.json"
 
-FEATURE_LABELS_ID = {
-    "Humidity3pm": "Kelembapan Sore (%)",
-    "Cloud3pm": "Tutupan Awan Sore (okta)",
-    "Pressure3pm": "Tekanan Udara Sore (hPa)",
-    "Rainfall": "Curah Hujan Hari Ini (mm)",
-    "Temp3pm": "Suhu Sore (°C)",
-    "WindSpeed3pm": "Kecepatan Angin Sore (km/h)",
-}
+LABEL = {"Humidity3pm": "Kelembapan jam 3 sore", "Cloud3pm": "Tutupan awan jam 3 sore", "Pressure3pm": "Tekanan udara jam 3 sore"}
+UNIT = {"Humidity3pm": "%", "Cloud3pm": "okta", "Pressure3pm": "hPa"}
+STEP = {"Humidity3pm": 1.0, "Cloud3pm": 1.0, "Pressure3pm": 0.1}
+DECIMALS = {"Humidity3pm": 0, "Cloud3pm": 0, "Pressure3pm": 1}
+BLUE, ORANGE, INK, MUTED, GRID = "#2a6cb5", "#d9601a", "#1f2937", "#6b7280", "#e5e7eb"
 
 
-def get_stretch_kwargs() -> dict:
-    """Kompatibilitas parameter lebar penuh tanpa menggunakan API deprecated."""
-    parts = st.__version__.split(".")
-    try:
-        major, minor = int(parts[0]), int(parts[1])
-    except (ValueError, IndexError):
-        major, minor = 1, 50
-
-    if (major, minor) >= (1, 50):
-        return {"width": "stretch"}
-    return {"use_container_width": True}
+def num(x: float, d: int = 4) -> str:
+    """Angka dengan koma desimal, sama seperti di laporan dan spreadsheet."""
+    s = f"{x:,.{d}f}"
+    s = s.replace(",", "#").replace(".", ",").replace("#", ".")
+    return s.replace("-", "−")
 
 
-@st.cache_resource
-def load_model_artifact(path: Path) -> dict:
-    """Memuat artefak model regresi linear sederhana dari file JSON."""
-    return json.loads(path.read_text(encoding="utf-8"))
+def tex(x: float, d: int = 4) -> str:
+    return num(x, d).replace(",", "{,}").replace(".", "{.}").replace("−", "-")
 
 
-def build_sklearn_verifier(a: float, b: float) -> LinearRegression:
-    """Membangun objek LinearRegression scikit-learn untuk verifikasi predict()."""
-    model = LinearRegression()
-    model.intercept_ = np.float64(a)
-    model.coef_ = np.array([b], dtype=np.float64)
-    model.n_features_in_ = 1
-    return model
+def tex_par(x: float, d: int = 4) -> str:
+    return f"({tex(x, d)})" if x < 0 else tex(x, d)
 
 
-def plot_linear_regression_line(
-    a: float,
-    b: float,
-    threshold_x: float,
-    current_x: float,
-    current_y_hat: float,
-    bin_summary: list,
-    scatter_sample: dict,
-) -> plt.Figure:
-    """Grafik garis Regresi Linear Sederhana (y = a + b*x) beserta posisi input pengguna."""
-    fig, ax = plt.subplots(figsize=(9.0, 4.8), dpi=120)
+def stretch() -> dict:
+    major, minor = (int(p) for p in st.__version__.split(".")[:2])
+    return {"width": "stretch"} if (major, minor) >= (1, 50) else {"use_container_width": True}
 
-    # 1. Titik sampel data aktual (0 dan 1) dengan sedikit jitter vertikal agar tidak bertumpuk
-    rng = np.random.default_rng(42)
-    sx = np.array(scatter_sample["x"], dtype=float)
-    sy = np.array(scatter_sample["y"], dtype=float)
-    sy_jitter = sy + rng.uniform(-0.03, 0.03, size=len(sy))
 
-    mask_rain = sy == 1
-    mask_dry = sy == 0
-    ax.scatter(
-        sx[mask_dry],
-        sy_jitter[mask_dry],
-        color="#F59E0B",
-        alpha=0.28,
-        s=20,
-        label="Sampel Aktual: Tidak Hujan (y = 0)",
-        zorder=2,
-    )
-    ax.scatter(
-        sx[mask_rain],
-        sy_jitter[mask_rain],
-        color="#3B82F6",
-        alpha=0.28,
-        s=20,
-        label="Sampel Aktual: Hujan (y = 1)",
-        zorder=2,
-    )
+@st.cache_data
+def load_json(path: str, mtime: float) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
-    # 2. Proporsi hujan empiris per rentang 10% Humidity3pm
-    bin_x = [item["center"] for item in bin_summary]
-    bin_y = [item["rain_rate"] for item in bin_summary]
-    ax.plot(
-        bin_x,
-        bin_y,
-        marker="o",
-        linestyle=":",
-        linewidth=1.5,
-        markersize=5.5,
-        color="#64748B",
-        label="Rata-rata Aktual per Rentang 10%",
-        zorder=3,
-    )
 
-    # 3. Garis Regresi Linear y = a + b*x
-    x_line = np.linspace(0.0, 100.0, 200)
-    y_line = a + b * x_line
-    ax.plot(
-        x_line,
-        y_line,
-        color="#1D4ED8",
-        linewidth=2.6,
-        label=rf"Garis Regresi: $\hat{{y}} = {a:.4f} + {b:.4f}\,x$",
-        zorder=4,
-    )
+def clean_axis(ax) -> None:
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set_color("#9ca3af")
+    ax.tick_params(colors=MUTED, length=0)
+    ax.set_axisbelow(True)
 
-    # 4. Garis batas keputusan (threshold y = 0.5 dan x = threshold_x)
-    ax.axhline(
-        0.5,
-        color="#DC2626",
-        linestyle="--",
-        linewidth=1.2,
-        alpha=0.85,
-        label="Batas Keputusan (Threshold = 0.50)",
-        zorder=3,
-    )
-    ax.axvline(
-        threshold_x,
-        color="#DC2626",
-        linestyle=":",
-        linewidth=1.2,
-        alpha=0.75,
-        zorder=3,
-    )
-    ax.axhline(0.0, color="#94A3B8", linewidth=0.8, alpha=0.6, zorder=1)
-    ax.axhline(1.0, color="#94A3B8", linewidth=0.8, alpha=0.6, zorder=1)
 
-    # 5. Titik input pengguna saat ini
-    point_color = "#1E40AF" if current_y_hat >= 0.5 else "#059669"
-    ax.scatter(
-        [current_x],
-        [current_y_hat],
-        color=point_color,
-        edgecolors="#FFFFFF",
-        linewidths=2.0,
-        s=150,
-        zorder=6,
-        label=f"Input Anda (x={current_x:.0f}%, ŷ={current_y_hat:.3f})",
-    )
-
-    # Anotasi posisi input saat ini
-    x_offset = -24 if current_x > 72 else 10
-    y_offset = -18 if current_y_hat > 0.85 else 14
-    ax.annotate(
-        f"x = {current_x:.0f}%\nŷ = {current_y_hat:+.4f}",
-        xy=(current_x, current_y_hat),
-        xytext=(x_offset, y_offset),
-        textcoords="offset points",
-        fontsize=9.5,
-        fontweight="bold",
-        color="#0F172A",
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#F8FAFC", edgecolor=point_color, lw=1.3),
-        arrowprops=dict(arrowstyle="->", color=point_color, lw=1.2),
-        zorder=7,
-    )
-
-    ax.text(
-        min(threshold_x + 1.2, 83.0),
-        -0.25,
-        f"x batas ≈ {threshold_x:.1f}%",
-        fontsize=8.8,
-        color="#B91C1C",
-        fontweight="bold",
-    )
-
-    ax.set_xlim(-2, 102)
-    ax.set_ylim(-0.32, 1.15)
-    ax.set_xlabel("Kelembapan Sore — Humidity3pm (x, %)", fontsize=10.5, fontweight="bold", color="#1E293B")
-    ax.set_ylabel(r"Nilai Prediksi $\hat{y}$ (0 = Tidak Hujan, 1 = Hujan)", fontsize=10.5, fontweight="bold", color="#1E293B")
-    ax.set_title(
-        "Grafik Regresi Linear Sederhana: Humidity3pm (x) vs Status Hujan Besok (y)",
-        fontsize=12,
-        fontweight="bold",
-        color="#0F172A",
-        pad=12,
-    )
-    ax.grid(True, linestyle="--", alpha=0.35, color="#94A3B8")
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", fontsize=8.5, frameon=True, facecolor="white", framealpha=0.92)
-
+def plot_contributions(features: list, contrib: np.ndarray, b0: float, y_hat: float, thr: float) -> plt.Figure:
+    """Dari rata-rata (b0) menuju skor akhir: sumbangan b_j · z_j tiap fitur."""
+    fig, ax = plt.subplots(figsize=(8.6, 3.0), dpi=130)
+    names = ["Rata-rata (b₀)"] + [LABEL[f] for f in features] + ["Skor ŷ"]
+    start = b0
+    ax.barh(0, b0, color="#9ca3af", height=0.55)
+    ends = [b0]
+    for i, c in enumerate(contrib, start=1):
+        ax.barh(i, c, left=start, color=BLUE if c >= 0 else ORANGE, height=0.55)
+        start += c
+        ends.append(start)
+    ax.barh(4, y_hat, color=INK, height=0.55)
+    texts = [num(b0, 3)] + [("+" if c >= 0 else "") + num(c, 3) for c in contrib] + [num(y_hat, 3)]
+    lefts = [0, b0] + ends[1:-1] + [0]
+    rights = [b0] + ends[1:] + [y_hat]
+    for i, t in enumerate(texts):
+        ax.text(max(lefts[i], rights[i], 0) + 0.012, i, t, va="center", fontsize=9, color=INK,
+                bbox={"facecolor": "white", "edgecolor": "none", "pad": 1}, zorder=5)
+    ax.axvline(thr, color=INK, lw=1, ls="--")
+    ax.text(thr, -0.62, f"ambang {num(thr, 2)}", ha="center", va="bottom", fontsize=8.5, color=INK)
+    ax.axvline(0, color="#9ca3af", lw=1)
+    ax.set_yticks(range(5), names, fontsize=9)
+    ax.invert_yaxis()
+    clean_axis(ax)
+    ax.grid(axis="x", color=GRID, lw=0.8)
+    ax.xaxis.set_major_formatter(lambda v, _: num(v, 1))
+    lo, hi = min(0, *ends, y_hat), max(thr, *ends, y_hat)
+    ax.set_xlim(lo - 0.05, hi + 0.12)
     fig.tight_layout()
     return fig
 
 
-def plot_confusion_matrix(cm: np.ndarray) -> plt.Figure:
-    """Visualisasi Confusion Matrix 2x2 yang bersih dan informatif."""
-    fig, ax = plt.subplots(figsize=(5.6, 4.4), dpi=120)
-    im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
-    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+def plot_threshold(table: list, best: float) -> plt.Figure:
+    fig, ax = plt.subplots(figsize=(5.6, 3.2), dpi=130)
+    x = [r["threshold"] for r in table]
+    ax.plot(x, [r["cv_f1_macro"] for r in table], color=BLUE, lw=2, marker="o", ms=5)
+    ax.plot(x, [r["cv_recall"] for r in table], color=ORANGE, lw=2, marker="o", ms=5)
+    ax.text(x[-1] + 0.008, table[-1]["cv_f1_macro"], "F1 macro", color=INK, fontsize=9, va="center")
+    ax.text(x[-1] + 0.008, table[-1]["cv_recall"], "Recall hujan", color=INK, fontsize=9, va="center")
+    ax.axvline(best, color=INK, lw=1, ls="--")
+    ax.text(best + 0.006, 0.12, f"terpilih {num(best, 2)}", fontsize=9, color=INK)
+    ax.set_xlim(0.18, 0.72)
+    ax.set_xticks([0.2, 0.3, 0.4, 0.5, 0.6], ["0,2", "0,3", "0,4", "0,5", "0,6"])
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1], ["0", "0,25", "0,50", "0,75", "1"])
+    ax.set_ylim(0, 1)
+    ax.set_xlabel("Ambang keputusan", fontsize=9, color=MUTED)
+    clean_axis(ax)
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    fig.tight_layout()
+    return fig
 
-    class_names = ["Tidak Hujan", "Hujan"]
-    tick_marks = np.arange(len(class_names))
-    ax.set_xticks(tick_marks)
-    ax.set_yticks(tick_marks)
-    ax.set_xticklabels(class_names, fontsize=10.5, fontweight="bold")
-    ax.set_yticklabels(class_names, fontsize=10.5, fontweight="bold")
 
-    ax.set_xlabel("Prediksi Model (Threshold 0.5)", fontsize=10.5, fontweight="bold", labelpad=8)
-    ax.set_ylabel("Label Aktual (Dataset)", fontsize=10.5, fontweight="bold", labelpad=8)
-    ax.set_title("Confusion Matrix (Test Set)", fontsize=12, fontweight="bold", pad=12)
-
-    cell_tags = [["TN", "FP"], ["FN", "TP"]]
-    total = cm.sum()
-    thresh = cm.max() / 2.0
-
+def plot_confusion(cm: list) -> plt.Figure:
+    fig, ax = plt.subplots(figsize=(4.4, 3.2), dpi=130)
+    arr = np.array(cm)
+    ax.imshow(arr, cmap="Blues", vmin=0, vmax=arr.max() * 1.15)
+    tags = [["benar", "alarm palsu"], ["hujan terlewat", "benar"]]
     for i in range(2):
         for j in range(2):
-            count = int(cm[i, j])
-            pct = (count / total * 100.0) if total > 0 else 0.0
-            text_color = "white" if count > thresh else "#0F172A"
-            ax.text(
-                j,
-                i,
-                f"{cell_tags[i][j]}\n{count:,}\n({pct:.1f}%)",
-                ha="center",
-                va="center",
-                color=text_color,
-                fontsize=11,
-                fontweight="bold",
-            )
-
+            color = "white" if arr[i, j] > arr.max() * 0.55 else INK
+            ax.text(j, i, f"{arr[i, j]}\n{tags[i][j]}", ha="center", va="center", color=color, fontsize=11)
+    ax.set_xticks([0, 1], ["Prediksi\ntidak hujan", "Prediksi\nhujan"], fontsize=9)
+    ax.set_yticks([0, 1], ["Aktual\ntidak hujan", "Aktual\nhujan"], fontsize=9)
+    ax.tick_params(length=0)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    ax.set_xticks([0.5], minor=True)
+    ax.set_yticks([0.5], minor=True)
+    ax.grid(which="minor", color="white", lw=3)
+    ax.tick_params(which="minor", length=0)
     fig.tight_layout()
     return fig
+
+
+def show(fig: plt.Figure) -> None:
+    st.pyplot(fig)
+    plt.close(fig)
+
+
+def matrix_tex(rows: list, d: int = 6) -> str:
+    body = r" \\ ".join(" & ".join(tex(v, d) for v in r[:3]) + " & " + tex(r[3], d) for r in rows)
+    return r"\left[\begin{array}{rrr|r}" + body + r"\end{array}\right]"
+
+
+def gauss_section(m: dict) -> None:
+    """Menampilkan matriks awal, tiap operasi baris, dan substitusi mundur."""
+    steps = m["gauss_steps"]
+    st.markdown("**Matriks awal [R + λI | c]**")
+    st.latex(matrix_tex(steps[0]["matriks"]))
+    targets = [(2, 1), (3, 1), (3, 2)]
+    for s, (r, p) in zip(steps[1:], targets):
+        st.markdown(f"Baris {r} dikurangi **{num(s['pengali'], 6)}** × baris {p}")
+        st.latex(matrix_tex(s["matriks"]))
+    M, b = steps[-1]["matriks"], m["b"]
+    st.markdown("**Substitusi mundur**")
+    st.latex(rf"b_3 = \frac{{{tex(M[2][3], 6)}}}{{{tex(M[2][2], 6)}}} = {tex(b[2], 6)}")
+    st.latex(rf"b_2 = \frac{{{tex(M[1][3], 6)} - {tex_par(M[1][2], 6)} \times {tex_par(b[2], 6)}}}{{{tex(M[1][1], 6)}}} = {tex(b[1], 6)}")
+    st.latex(
+        rf"b_1 = \frac{{{tex(M[0][3], 6)} - {tex_par(M[0][1], 6)} \times {tex_par(b[1], 6)} - {tex_par(M[0][2], 6)} \times {tex_par(b[2], 6)}}}"
+        rf"{{{tex(M[0][0], 6)}}} = {tex(b[0], 6)}"
+    )
+    st.latex(rf"b_0 = \bar{{y}} = {tex(m['b0'], 6)}")
 
 
 def main() -> None:
-    stretch_kwargs = get_stretch_kwargs()
-
-    # Header Aplikasi
-    st.title("📈 Amba Forecast — Prediksi Hujan (Regresi Linear Sederhana)")
+    st.title("Amba Forecast")
     st.caption(
-        "Aplikasi Pembelajaran Mesin untuk Pengenalan Pola (**Simple Linear Regression / OLS**) — "
-        "Memprediksi status hujan besok ($t+1$) dari **Kelembapan Sore (`Humidity3pm`)** hari ini "
-        "menggunakan rumus biasa $y = a + b \\cdot x$ (tanpa Z-Score dan tanpa Sigmoid)."
+        "Pengenalan pola hari hujan dan tidak hujan dengan regresi linear berganda + Ridge. "
+        "Masukkan cuaca jam 3 sore hari ini, aplikasi memperkirakan apakah besok hujan."
     )
-
-    # Cek keberadaan file model terlatih
     if not MODEL_PATH.exists():
-        st.error(
-            f"File model `{MODEL_PATH.name}` belum ditemukan di folder proyek.\n\n"
-            "Silakan jalankan perintah berikut di terminal terlebih dahulu untuk melatih model:\n\n"
-            "```bash\npython train_amba_forecast.py\n```"
-        )
+        st.error("File model belum ada. Jalankan `python train_amba_forecast.py` lebih dulu.")
         st.stop()
 
-    artifact = load_model_artifact(MODEL_PATH)
-    ols = artifact["ols"]
-    metrics = artifact["metrics"]
-    feature_stats = artifact["feature_stats"]
-    feature_correlations = artifact["feature_correlations"]
-    bin_summary = artifact["bin_summary"]
-    scatter_sample = artifact["scatter_sample"]
-    sample_tests = artifact["sample_tests"]
+    art = load_json(str(MODEL_PATH), MODEL_PATH.stat().st_mtime)
+    val = load_json(str(VALIDATION_PATH), VALIDATION_PATH.stat().st_mtime) if VALIDATION_PATH.exists() else None
+    feats, model, thr, stats = art["features"], art["model"], art["threshold"], art["feature_stats"]
+    mean, std, b = (np.array(model[k]) for k in ("mean", "std", "b"))
+    b0 = model["b0"]
+    samples = {s["label"]: s for s in art["samples"]}
 
-    a = float(ols["a"])
-    b = float(ols["b"])
-    threshold_y = float(ols["threshold_y"])
-    threshold_x = float(ols["threshold_x"])
+    def median(f: str) -> float:
+        return round(stats[f]["median"], DECIMALS[f])
 
-    min_hum = max(0.0, float(math.floor(feature_stats["min"])))
-    max_hum = min(100.0, float(math.ceil(feature_stats["max"])))
-    median_hum = float(min(max(feature_stats["median"], min_hum), max_hum))
+    for f in feats:
+        st.session_state.setdefault(f"in_{f}", median(f))
 
-    # Inisialisasi session state
-    if "input_Humidity3pm" not in st.session_state:
-        st.session_state["input_Humidity3pm"] = median_hum
-    if "demo_selector" not in st.session_state:
-        st.session_state["demo_selector"] = "Input Manual"
+    def load_sample() -> None:
+        s = samples.get(st.session_state["sample"])
+        if s:
+            for f in feats:
+                st.session_state[f"in_{f}"] = s["values"][f]
 
-    sample_map = {item["label"]: item for item in sample_tests}
-    demo_options = ["Input Manual"] + list(sample_map.keys())
+    def reset() -> None:
+        st.session_state["sample"] = "Input manual"
+        for f in feats:
+            st.session_state[f"in_{f}"] = median(f)
 
-    def apply_selected_sample() -> None:
-        selected_label = st.session_state["demo_selector"]
-        if selected_label in sample_map:
-            val = float(sample_map[selected_label]["humidity3pm"])
-            st.session_state["input_Humidity3pm"] = float(min(max(val, min_hum), max_hum))
-
-    def reset_to_median() -> None:
-        st.session_state["demo_selector"] = "Input Manual"
-        st.session_state["input_Humidity3pm"] = median_hum
-
-    # =========================================================================
-    # SIDEBAR: INPUT KELEMBAPAN SORE HARI INI (x)
-    # =========================================================================
     with st.sidebar:
-        st.header("🌦️ Input Cuaca Hari Ini (t)")
-        st.caption(
-            "Model Regresi Linear Sederhana ($y = a + b \\cdot x$) menggunakan "
-            "1 fitur utama dengan korelasi tertinggi terhadap hujan besok: **Humidity3pm**."
-        )
-
-        selected_demo = st.selectbox(
-            "Muat Sampel Data Uji (Demo Cepat)",
-            options=demo_options,
-            key="demo_selector",
-            on_change=apply_selected_sample,
-        )
-
-        active_sample = sample_map.get(selected_demo)
-        if active_sample is not None:
-            gt_code = active_sample["ground_truth"]
-            st.info(
-                f"**Label Asli Dataset (Ground Truth):**\n\n"
-                f"{'🌧️ Hujan (Kelas 1 / Yes)' if gt_code == 1 else '☀️ Tidak Hujan (Kelas 0 / No)'}"
+        st.header("Cuaca hari ini")
+        choice = st.selectbox("Pakai contoh data uji", ["Input manual", *samples], key="sample", on_change=load_sample)
+        for f in feats:
+            st.slider(
+                f"{LABEL[f]} ({UNIT[f]})",
+                min_value=float(stats[f]["min"]),
+                max_value=float(stats[f]["max"]),
+                step=STEP[f],
+                format=f"%.{DECIMALS[f]}f",
+                key=f"in_{f}",
             )
+        st.button("Kembalikan ke nilai tengah", on_click=reset, **stretch())
 
-        st.divider()
-        st.subheader("Parameter Fitur Tunggal (x)")
+    x = np.array([st.session_state[f"in_{f}"] for f in feats], float)
+    z = (x - mean) / std
+    contrib = b * z
+    y_hat = float(b0 + contrib.sum())
+    rain = y_hat >= thr
 
-        humidity3pm = st.slider(
-            "Kelembapan Sore — Humidity3pm (%)",
-            min_value=min_hum,
-            max_value=max_hum,
-            step=1.0,
-            format="%.0f%%",
-            key="input_Humidity3pm",
-            help=(
-                f"Rentang dataset: {feature_stats['min']:.0f}% – {feature_stats['max']:.0f}% | "
-                f"Median: {feature_stats['median']:.1f}%"
-            ),
-        )
+    tab1, tab2, tab3, tab4 = st.tabs(["Prediksi besok", "Bedah rumus", "Hitung manual 12 data", "Evaluasi model"])
 
-        st.caption(
-            f"💡 **Batas Keputusan ($\\hat{{y}} = 0.50$):**\n\n"
-            f"`Humidity3pm ≥ {threshold_x:.2f}%` → **Hujan (1)**\n\n"
-            f"`Humidity3pm < {threshold_x:.2f}%` → **Tidak Hujan (0)**"
-        )
-
-        st.button(
-            "Reset ke Nilai Median",
-            on_click=reset_to_median,
-            **stretch_kwargs,
-        )
-
-    # Perhitungan manual Regresi Linear Sederhana: y_hat = a + b * x
-    x_val = float(humidity3pm)
-    bx_term = b * x_val
-    y_hat_manual = a + bx_term
-    y_hat_clamped = min(max(y_hat_manual, 0.0), 1.0)
-    pred_class = 1 if y_hat_manual >= threshold_y else 0
-
-    # Verifikasi menggunakan scikit-learn LinearRegression
-    sk_verifier = build_sklearn_verifier(a, b)
-    y_hat_sklearn = float(sk_verifier.predict(np.array([[x_val]], dtype=float))[0])
-
-    # Cek apakah user mengubah nilai input setelah memuat sampel demo
-    sample_modified = False
-    if active_sample is not None:
-        expected_val = float(min(max(active_sample["humidity3pm"], min_hum), max_hum))
-        if abs(x_val - expected_val) > 1e-6:
-            sample_modified = True
-
-    # =========================================================================
-    # AREA UTAMA: 3 TAB
-    # =========================================================================
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "🌦️ Prediksi Besok (t+1)",
-            "🧮 Bedah Rumus & Perhitungan Manual",
-            "📊 Evaluasi Model & Parameter",
-        ]
-    )
-
-    # -------------------------------------------------------------------------
-    # TAB 1: PREDIKSI BESOK (t+1)
-    # -------------------------------------------------------------------------
     with tab1:
-        st.subheader("Hasil Prediksi Status Hujan Besok (t+1)")
-
-        if pred_class == 1:
-            st.markdown(
-                """
-                <div style="
-                    background: linear-gradient(135deg, #1E3A8A 0%, #2563EB 100%);
-                    color: #FFFFFF;
-                    padding: 20px 24px;
-                    border-radius: 12px;
-                    margin-bottom: 16px;
-                    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
-                ">
-                    <div style="font-size: 0.9rem; opacity: 0.9; letter-spacing: 0.04em;">
-                        STATUS PREDIKSI REGRESI LINEAR (THRESHOLD ŷ ≥ 0.50)
-                    </div>
-                    <div style="font-size: 1.75rem; font-weight: 800; margin-top: 4px;">
-                        🌧️ BERPOTENSI HUJAN (Kelas 1)
-                    </div>
-                    <div style="font-size: 0.95rem; margin-top: 6px; opacity: 0.95;">
-                        Nilai prediksi garis regresi (ŷ) telah mencapai atau melampaui batas keputusan 0.50.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+        if rain:
+            st.info(f"### 🌧️ Berpotensi hujan\nSkor ŷ = {num(y_hat)}, sudah mencapai ambang {num(thr, 2)}.")
         else:
-            st.markdown(
-                """
-                <div style="
-                    background: linear-gradient(135deg, #065F46 0%, #059669 100%);
-                    color: #FFFFFF;
-                    padding: 20px 24px;
-                    border-radius: 12px;
-                    margin-bottom: 16px;
-                    box-shadow: 0 4px 12px rgba(5, 150, 105, 0.25);
-                ">
-                    <div style="font-size: 0.9rem; opacity: 0.9; letter-spacing: 0.04em;">
-                        STATUS PREDIKSI REGRESI LINEAR (THRESHOLD ŷ ≥ 0.50)
-                    </div>
-                    <div style="font-size: 1.75rem; font-weight: 800; margin-top: 4px;">
-                        ☀️ TIDAK HUJAN (Kelas 0)
-                    </div>
-                    <div style="font-size: 0.95rem; margin-top: 6px; opacity: 0.95;">
-                        Nilai prediksi garis regresi (ŷ) berada di bawah batas keputusan 0.50.
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+            st.success(f"### ☀️ Tidak hujan\nSkor ŷ = {num(y_hat)}, masih di bawah ambang {num(thr, 2)}.")
 
-        # Metrik utama
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            st.metric("Nilai Prediksi Linear (ŷ)", f"{y_hat_manual:+.4f}")
-        with col2:
-            st.metric("Estimasi Skor Hujan (0%–100%)", f"{y_hat_clamped * 100:.2f}%")
-        with col3:
-            delta_x = x_val - threshold_x
-            st.metric(
-                "Input Humidity3pm (x)",
-                f"{x_val:.0f}%",
-                delta=f"{delta_x:+.2f}% dari batas {threshold_x:.1f}%",
-            )
-
-        # Catatan khusus bila output regresi linear keluar dari rentang [0, 1]
-        if y_hat_manual < 0.0 or y_hat_manual > 1.0:
-            st.info(
-                f"ℹ️ **Karakteristik Regresi Linear Biasa:** Nilai mentah $\\hat{{y}} = {y_hat_manual:.4f}$ "
-                f"berada di luar rentang $[0, 1]$ karena persamaan garis lurus $y = a + b \\cdot x$ tidak dibatasi "
-                f"oleh fungsi Sigmoid seperti pada Logistic Regression. Untuk tampilan indikator di bawah, "
-                f"nilai dibatasi (*clamped*) ke rentang 0%–100%."
-            )
-
-        # Progress bar
-        st.write("**Indikator Skor Prediksi terhadap Batas Keputusan (Threshold = 0.50)**")
-        st.progress(
-            y_hat_clamped,
-            text=f"ŷ = {y_hat_manual:.4f} (Clamped: {y_hat_clamped * 100:.2f}% | Batas Keputusan = 50.00%)",
-        )
-
-        # Perbandingan dengan Ground Truth bila menggunakan sampel data uji
-        if active_sample is not None:
-            gt_code = active_sample["ground_truth"]
-            gt_text = active_sample["ground_truth_text"]
-            pred_text = "Hujan" if pred_class == 1 else "Tidak Hujan"
-            is_match = pred_class == gt_code
-
-            if sample_modified:
-                st.info(
-                    f"Catatan: Anda telah mengubah nilai input dari sampel uji ini. "
-                    f"Label asli sampel awal adalah **{gt_text} (Kelas {gt_code})**, "
-                    f"sedangkan prediksi input saat ini adalah **{pred_text} (Kelas {pred_class})**."
-                )
-            elif is_match:
-                st.success(
-                    f"**Perbandingan dengan Ground Truth: COCOK ✅** — "
-                    f"Prediksi Model: **{pred_text} (Kelas {pred_class})** | "
-                    f"Label Asli Dataset: **{gt_text} (Kelas {gt_code})**."
-                )
+        s = samples.get(choice)
+        if s:
+            changed = any(abs(s["values"][f] - st.session_state[f"in_{f}"]) > 1e-9 for f in feats)
+            actual = "hujan" if s["y"] else "tidak hujan"
+            if changed:
+                st.caption(f"Nilai contoh sudah diubah. Pada data aslinya, besoknya {actual}.")
+            elif bool(s["y"]) == rain:
+                st.caption(f"✅ Cocok dengan data asli: besoknya {actual}.")
             else:
-                st.warning(
-                    f"**Perbandingan dengan Ground Truth: MELESET ⚠️** — "
-                    f"Prediksi Model: **{pred_text} (Kelas {pred_class})** | "
-                    f"Label Asli Dataset: **{gt_text} (Kelas {gt_code})**."
-                )
+                st.caption(f"⚠️ Meleset: pada data asli, besoknya {actual}.")
 
-        st.divider()
-
-        # Visualisasi Garis Regresi Linear Sederhana
-        st.subheader("Visualisasi Garis Regresi Linear Sederhana (y = a + bx)")
-        st.caption(
-            "Garis biru menunjukkan persamaan lurus $\\hat{y} = a + b \\cdot x$. "
-            "Titik besar menandai posisi input `Humidity3pm` Anda saat ini relatif terhadap batas keputusan $\\hat{y} = 0.50$."
+        st.subheader("Dari mana skornya?")
+        st.caption("Mulai dari rata-rata kejadian hujan, lalu tiap fitur menaikkan (biru) atau menurunkan (oranye) skor.")
+        show(plot_contributions(feats, contrib, b0, y_hat, thr))
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Fitur": [LABEL[f] for f in feats],
+                    "Nilai hari ini": [f"{num(v, DECIMALS[f])} {UNIT[f]}" for f, v in zip(feats, x)],
+                    "z-score": [num(v) for v in z],
+                    "Bobot b": [num(v) for v in b],
+                    "Sumbangan b · z": [num(v) for v in contrib],
+                }
+            ),
+            hide_index=True,
+            **stretch(),
         )
-        fig_reg = plot_linear_regression_line(
-            a=a,
-            b=b,
-            threshold_x=threshold_x,
-            current_x=x_val,
-            current_y_hat=y_hat_manual,
-            bin_summary=bin_summary,
-            scatter_sample=scatter_sample,
-        )
-        st.pyplot(fig_reg)
-        plt.close(fig_reg)
+        st.caption("ŷ adalah skor garis regresi, bukan peluang murni, sehingga nilainya bisa di bawah 0 atau di atas 1.")
 
-    # -------------------------------------------------------------------------
-    # TAB 2: BEDAH RUMUS & PERHITUNGAN MANUAL
-    # -------------------------------------------------------------------------
     with tab2:
-        st.subheader("Rumus Klasik Regresi Linear Sederhana (Ordinary Least Squares)")
-        st.markdown(
-            "Berbeda dengan Logistic Regression yang memakai Z-Score dan fungsi Sigmoid, "
-            "**Regresi Linear Sederhana** menggunakan persamaan garis lurus langsung terhadap nilai asli fitur $x$ (`Humidity3pm`):"
-        )
+        st.subheader("Rumus model")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**1. Samakan skala tiap fitur (z-score)**")
+            st.latex(r"z_j = \frac{x_j - \bar{x}_j}{\sigma_j}")
+            st.markdown("**2. Skor regresi linear berganda**")
+            st.latex(r"\hat{y} = b_0 + b_1 z_1 + b_2 z_2 + b_3 z_3")
+        with c2:
+            st.markdown("**3. Bobot dicari dengan Ridge**")
+            st.latex(r"\min_b \; \frac{1}{n}\sum (y-\hat{y})^2 + \lambda \sum b_j^2")
+            st.latex(r"(R + \lambda I)\, b = c, \qquad b_0 = \bar{y}")
+            st.caption("R = korelasi antarfitur, c = kovarians z dengan y. Jika λ = 0, ini regresi linear berganda biasa.")
 
-        f_col1, f_col2 = st.columns(2)
-        with f_col1:
-            st.markdown("**1. Persamaan Garis Regresi Linear**")
-            st.latex(r"\hat{y} = a + b \cdot x")
+        st.subheader("Hitungan untuk input saat ini")
+        for i, f in enumerate(feats):
+            d = DECIMALS[f]
+            st.latex(rf"z_{i + 1} = \frac{{{tex(x[i], d)} - {tex(mean[i], 6)}}}{{{tex(std[i], 6)}}} = {tex(z[i], 6)}")
+        st.latex(rf"\hat{{y}} = {tex(b0, 6)} " + " ".join(rf"+ {tex_par(b[i], 6)} \times {tex_par(z[i], 6)}" for i in range(3)))
+        sign = r"\ge" if rain else "<"
+        st.latex(rf"\hat{{y}} = {tex(y_hat, 6)} {sign} {tex(thr, 2)} \;\Rightarrow\; \text{{{'Hujan' if rain else 'Tidak hujan'}}}")
 
-            st.markdown("**3. Mencari Intercept ($a$)**")
-            st.latex(r"a = \bar{y} - b \cdot \bar{x}")
+        st.subheader(f"Asal bobot: eliminasi Gauss dari {model['n']} data latih")
+        st.caption(f"λ = {num(model['lambda'], 2)} ditambahkan ke diagonal, jadi angka diagonalnya {num(1 + model['lambda'], 2)}.")
+        gauss_section(model)
+        v = art["verification"]
+        st.success(f"Cocok dengan scikit-learn Ridge. Selisih bobot terbesar {v['diff_b']:.1e}.")
 
-        with f_col2:
-            st.markdown("**2. Mencari Kemiringan / Slope ($b$)**")
-            st.latex(
-                r"b = \frac{n \sum (x_i y_i) - (\sum x_i)(\sum y_i)}"
-                r"{n \sum (x_i^2) - (\sum x_i)^2}"
-            )
-
-            st.markdown("**4. Aturan Keputusan (Threshold = 0.50)**")
-            st.latex(
-                r"\hat{y}_{\text{kelas}} = \begin{cases} "
-                r"1 \text{ (Hujan)}, & \text{jika } \hat{y} \ge 0.50 \\ "
-                r"0 \text{ (Tidak Hujan)}, & \text{jika } \hat{y} < 0.50 "
-                r"\end{cases}"
-            )
-
-        st.divider()
-
-        # Bagian Penurunan Nilai a dan b dari Data Latih
-        st.subheader("Penurunan Parameter a dan b dari Data Latih (Training Set)")
-        sum_df = pd.DataFrame(
-            [
-                {"Komponen": "Jumlah Data Latih (n)", "Simbol": "n", "Nilai": f"{ols['n']:,}"},
-                {"Komponen": "Jumlah Nilai x (Humidity3pm)", "Simbol": "Σx", "Nilai": f"{ols['sum_x']:,.2f}"},
-                {"Komponen": "Jumlah Nilai y (RainTomorrow)", "Simbol": "Σy", "Nilai": f"{ols['sum_y']:,.2f}"},
-                {"Komponen": "Jumlah Perkalian x dan y", "Simbol": "Σ(xy)", "Nilai": f"{ols['sum_xy']:,.2f}"},
-                {"Komponen": "Jumlah Kuadrat x", "Simbol": "Σ(x²)", "Nilai": f"{ols['sum_x2']:,.2f}"},
-                {"Komponen": "Rata-rata x", "Simbol": "x̄ = Σx / n", "Nilai": f"{ols['mean_x']:.6f}"},
-                {"Komponen": "Rata-rata y", "Simbol": "ȳ = Σy / n", "Nilai": f"{ols['mean_y']:.6f}"},
-            ]
-        )
-        st.dataframe(sum_df, hide_index=True, **stretch_kwargs)
-
-        st.markdown("**Substitusi untuk memperoleh Slope ($b$) dan Intercept ($a$):**")
-        st.latex(
-            rf"b = \frac{{({ols['n']:,})({ols['sum_xy']:,.0f}) - ({ols['sum_x']:,.0f})({ols['sum_y']:,.0f})}}"
-            rf"{{({ols['n']:,})({ols['sum_x2']:,.0f}) - ({ols['sum_x']:,.0f})^2}} "
-            rf"= \frac{{{ols['numerator_b']:,.2f}}}{{{ols['denominator_b']:,.2f}}} = {b:.6f}"
-        )
-        st.latex(
-            rf"a = \bar{{y}} - b \cdot \bar{{x}} = {ols['mean_y']:.6f} - ({b:.6f} \times {ols['mean_x']:.6f}) = {a:.6f}"
-        )
-        st.latex(
-            rf"\text{{Persamaan Akhir:}} \quad \hat{{y}} = ({a:.6f}) + ({b:.6f}) \cdot \text{{Humidity3pm}}"
-        )
-
-        st.divider()
-
-        # Substitusi Input Pengguna Saat Ini
-        st.subheader("Perhitungan Manual Dinamis (Sesuai Input Anda Saat Ini)")
-        st.markdown(f"**Langkah A — Substitusi $x = {x_val:.2f}\\%$ ke persamaan $\\hat{{y}} = a + b \\cdot x$:**")
-        st.latex(rf"\hat{{y}} = ({a:.6f}) + ({b:.6f} \times {x_val:.2f})")
-        st.latex(rf"\hat{{y}} = ({a:.6f}) + ({bx_term:.6f}) = {y_hat_manual:.6f}")
-
-        st.markdown("**Langkah B — Bandingkan dengan Batas Keputusan (Threshold = 0.50):**")
-        decision_word = "BERPOTENSI HUJAN (Kelas 1)" if pred_class == 1 else "TIDAK HUJAN (Kelas 0)"
-        comp_sign = r"\ge" if pred_class == 1 else "<"
-        st.latex(rf"\hat{{y}} = {y_hat_manual:.6f} {comp_sign} 0.50 \implies \text{{{decision_word}}}")
-
-        st.markdown("**Langkah C — Verifikasi Rumus Manual vs `sklearn.linear_model.LinearRegression`:**")
-        v_col1, v_col2, v_col3 = st.columns(3)
-        with v_col1:
-            st.metric("ŷ Rumus Manual (a + b·x)", f"{y_hat_manual:.8f}")
-        with v_col2:
-            st.metric("ŷ sklearn model.predict()", f"{y_hat_sklearn:.8f}")
-        with v_col3:
-            st.metric("Selisih Absolut", f"{abs(y_hat_manual - y_hat_sklearn):.2e}")
-
-    # -------------------------------------------------------------------------
-    # TAB 3: EVALUASI MODEL & PARAMETER
-    # -------------------------------------------------------------------------
     with tab3:
-        st.subheader("Performa Evaluasi Model pada Test Set (20% Data)")
-
-        n_train = metrics.get("n_train", 0)
-        n_test = metrics.get("n_test", 0)
-        n_total = metrics.get("n_total_clean", n_train + n_test)
-        st.caption(
-            f"Total data bersih: **{n_total:,}** baris | "
-            f"Data Latih (80%): **{n_train:,}** baris | "
-            f"Data Uji (20%): **{n_test:,}** baris | "
-            f"Model: `Simple Linear Regression (OLS)` pada fitur `Humidity3pm`"
+        man = art["manual"]
+        m12 = man["model"]
+        st.subheader("Contoh kecil yang bisa dikerjakan dengan kalkulator")
+        st.caption("12 data latih asli (9 tidak hujan, 3 hujan) dan 5 data uji. Langkahnya sama persis dengan spreadsheet dan slide.")
+        tr = pd.DataFrame(man["train"])
+        Z12 = (tr[feats].to_numpy(float) - np.array(m12["mean"])) / np.array(m12["std"])
+        show12 = pd.DataFrame({"Data": tr["Manual"], "Lokasi": tr["Location"], "Tanggal": tr["Date"]})
+        for j, f in enumerate(feats):
+            show12[f] = [num(v, DECIMALS[f]) for v in tr[f]]
+        show12["y"] = tr["y"]
+        for j in range(3):
+            show12[f"z{j + 1}"] = [num(v) for v in Z12[:, j]]
+        st.markdown("**Langkah 1 dan 2. Data dan z-score**")
+        st.dataframe(show12, hide_index=True, height=458, **stretch())
+        st.dataframe(
+            pd.DataFrame(
+                {"Fitur": feats, "Rata-rata": [num(v, 6) for v in m12["mean"]], "Simpangan baku": [num(v, 6) for v in m12["std"]]}
+            ),
+            hide_index=True,
+            **stretch(),
         )
+        st.markdown("**Langkah 3 sampai 5. Matriks, λ, dan eliminasi Gauss**")
+        gauss_section(m12)
+        st.markdown("**Langkah 6. Prediksi 5 data uji**")
+        q = pd.DataFrame(man["test"])
+        pred = [v >= thr for v in man["score_subset"]]
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Data": q["Manual"],
+                    "Lokasi": q["Location"],
+                    **{f: [num(v, DECIMALS[f]) for v in q[f]] for f in feats},
+                    "ŷ (12 data)": [num(v, 6) for v in man["score_subset"]],
+                    "ŷ (720 data)": [num(v, 6) for v in man["score_full"]],
+                    "Prediksi": ["Hujan" if p else "Tidak hujan" for p in pred],
+                    "Data asli": ["Hujan" if v else "Tidak hujan" for v in q["y"]],
+                }
+            ),
+            hide_index=True,
+            **stretch(),
+        )
+        ok = sum(bool(a) == bool(p) for a, p in zip(q["y"], pred))
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Benar", f"{ok} dari 5")
+        c2.metric("MSE", num(man["metrics"]["mse"], 6))
+        c3.metric("RMSE", num(man["metrics"]["rmse"], 6))
 
-        st.markdown("**1. Metrik Evaluasi Regresi Linear**")
-        r_col1, r_col2, r_col3, r_col4 = st.columns(4)
-        with r_col1:
-            st.metric("R-Squared (R²)", f"{metrics['r2']:.4f}")
-        with r_col2:
-            st.metric("MSE", f"{metrics['mse']:.4f}")
-        with r_col3:
-            st.metric("RMSE", f"{metrics['rmse']:.4f}")
-        with r_col4:
-            st.metric("MAE", f"{metrics['mae']:.4f}")
+    with tab4:
+        m = art["metrics"]
+        st.subheader(f"Hasil pada {m['n_test']} data uji")
+        cols = st.columns(5)
+        for col, (name, key) in zip(
+            cols, [("Akurasi", "accuracy"), ("Presisi hujan", "precision"), ("Recall hujan", "recall"), ("F1 macro", "f1_macro"), ("RMSE", "rmse")]
+        ):
+            col.metric(name, num(m[key]) if key in ("f1_macro", "rmse") else num(m[key] * 100, 2) + "%")
 
-        st.markdown("**2. Metrik Evaluasi Klasifikasi (Threshold $\\hat{y} \\ge 0.50$)**")
-        c_col1, c_col2, c_col3, c_col4 = st.columns(4)
-        with c_col1:
-            st.metric("Accuracy", f"{metrics['accuracy'] * 100:.2f}%")
-        with c_col2:
-            st.metric("Precision (Kelas Hujan)", f"{metrics['precision'] * 100:.2f}%")
-        with c_col3:
-            st.metric("Recall (Kelas Hujan)", f"{metrics['recall'] * 100:.2f}%")
-        with c_col4:
-            st.metric("F1-Score (Kelas Hujan)", f"{metrics['f1_score'] * 100:.2f}%")
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Confusion matrix**")
+            show(plot_confusion(m["confusion_matrix"]))
+        with right:
+            st.markdown("**Pemilihan ambang (5-fold CV, data latih)**")
+            show(plot_threshold(art["tuning"]["threshold_table"], thr))
 
-        st.divider()
+        if val:
+            names = {
+                "baseline": "Selalu tidak hujan",
+                "lama_1_fitur": "Model lama: 1 fitur, ambang 0,50",
+                "ols_3_fitur": "3 fitur tanpa Ridge, ambang 0,50",
+                "akhir": "Model akhir: 3 fitur + Ridge + ambang CV",
+            }
 
-        eval_left, eval_right = st.columns([1.0, 1.25], gap="large")
-
-        with eval_left:
-            st.subheader("Confusion Matrix")
-            cm_array = np.array(metrics["confusion_matrix"], dtype=int)
-            fig_cm = plot_confusion_matrix(cm_array)
-            st.pyplot(fig_cm)
-            plt.close(fig_cm)
-
-        with eval_right:
-            st.subheader("Ringkasan Parameter Tetap Model (Untuk Laporan)")
-            param_summary_df = pd.DataFrame(
-                [
-                    {"Parameter": "Intercept (a)", "Nilai": f"{a:.6f}", "Keterangan": "Nilai ŷ saat Humidity3pm = 0%"},
-                    {"Parameter": "Slope (b)", "Nilai": f"{b:.6f}", "Keterangan": "Kenaikan ŷ tiap +1% Humidity3pm"},
-                    {"Parameter": "Korelasi Pearson (r)", "Nilai": f"{ols['r_train']:+.6f}", "Keterangan": "Kekuatan hubungan linear (data latih)"},
-                    {"Parameter": "Batas Keputusan (x)", "Nilai": f"{threshold_x:.2f}%", "Keterangan": "Nilai Humidity3pm saat ŷ = 0.50"},
-                ]
-            )
-            st.dataframe(param_summary_df, hide_index=True, **stretch_kwargs)
-
-            st.subheader("Justifikasi Pemilihan Fitur Tunggal (Korelasi 6 Fitur)")
-            corr_rows = []
-            for rank, item in enumerate(feature_correlations, start=1):
-                feat = item["feature"]
-                corr_rows.append(
-                    {
-                        "Peringkat": rank,
-                        "Fitur": feat,
-                        "Keterangan": FEATURE_LABELS_ID.get(feat, feat),
-                        "Korelasi (r)": round(float(item["r"]), 4),
-                        "r²": round(float(item["r2"]), 4),
-                        "Status": "✅ Terpilih" if item["selected"] else "—",
-                    }
+            def table(res: dict) -> pd.DataFrame:
+                return pd.DataFrame(
+                    [
+                        {
+                            "Model": names[k],
+                            "Akurasi": num(r["accuracy"] * 100, 2) + "%",
+                            "Presisi hujan": num(r["precision"] * 100, 2) + "%" if r["precision"] else "–",
+                            "Recall hujan": num(r["recall"] * 100, 2) + "%",
+                            "F1 macro": num(r["f1_macro"]),
+                            "RMSE": num(r["rmse"]),
+                        }
+                        for k, r in res.items()
+                    ]
                 )
-            corr_df = pd.DataFrame(corr_rows)
-            st.dataframe(corr_df, hide_index=True, **stretch_kwargs)
-            st.caption(
-                "Karena Regresi Linear Sederhana hanya menggunakan 1 variabel bebas (x), "
-                "`Humidity3pm` dipilih karena memiliki nilai korelasi $|r|$ tertinggi terhadap `RainTomorrow`."
-            )
+
+            st.markdown("**Perbandingan pada 180 data uji yang sama**")
+            st.dataframe(table(val["utama"]), hide_index=True, **stretch())
+            if "luar_sampel" in val:
+                st.markdown(f"**Diuji lagi pada {num(val['luar_sampel_n'], 0)} baris Kaggle yang tidak ikut melatih model**")
+                st.dataframe(table(val["luar_sampel"]), hide_index=True, **stretch())
+                st.caption("Recall naik jelas, tetapi presisi turun: model lebih banyak menangkap hujan dengan alarm palsu yang juga lebih banyak.")
+
+        st.markdown("**Pemilihan λ (5-fold CV, data latih)**")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"λ": num(r["lambda"], 2), "MSE validasi": num(r["cv_mse"], 6), "": "terpilih" if r["lambda"] == model["lambda"] else ""}
+                    for r in art["tuning"]["lambda_table"]
+                ]
+            ),
+            hide_index=True,
+            **stretch(),
+        )
+        st.markdown("**Pemilihan fitur (korelasi dengan hujan besok)**")
+        fs = art["feature_selection"]
+        st.dataframe(
+            pd.DataFrame(
+                [{"Fitur": r["feature"], "Korelasi r": num(r["r"]), "": "dipakai" if r["selected"] else ""} for r in fs["ranking"]]
+            ),
+            hide_index=True,
+            **stretch(),
+        )
+        st.caption(f"Korelasi dihitung dari {num(fs['n_ranking'], 0)} baris bersih, tanpa 180 data uji.")
 
 
 if __name__ == "__main__":
